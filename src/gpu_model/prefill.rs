@@ -637,9 +637,21 @@ impl GpuModel<'_> {
                     let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
                     // A batch step: the CPU runs the missed experts (each read once for all rows, in RAM) beside the
                     // resident GEMMs, instead of a PCIe copy of each that costs more than the CPU's pass.
-                    let cpu = if rows.is_some() && c.hadamard.is_none() && !missed.is_empty() {
-                        let hv = g.get::<f32>(&pf.slab, l.h, t * ne)?;
-                        Some((std::mem::take(&mut missed), hv.chunks_exact(ne).map(<[f32]>::to_vec).collect::<Vec<_>>()))
+                    // STRATA_CPU_PF_ROWS=R: in a single-request prefill, the CPU also runs each missed expert that has
+                    // at most R rows in this chunk; the busier ones still copy over PCIe. 0 (default) keeps the copy.
+                    let cpu_rows = std::env::var("STRATA_CPU_PF_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                    let cpu = if c.hadamard.is_none() && !missed.is_empty() && (rows.is_some() || cpu_rows > 0) {
+                        let take: Vec<usize> = if rows.is_some() {
+                            std::mem::take(&mut missed)
+                        } else {
+                            let (small, big): (Vec<usize>, Vec<usize>) = missed.iter().partition(|&&e| off[e + 1] - off[e] <= cpu_rows);
+                            missed = big;
+                            small
+                        };
+                        if take.is_empty() { None } else {
+                            let hv = g.get::<f32>(&pf.slab, l.h, t * ne)?;
+                            Some((take, hv.chunks_exact(ne).map(<[f32]>::to_vec).collect::<Vec<_>>()))
+                        }
                     } else { None };
                     if let Some(pre) = &pre {
                         let w: Vec<_> = MATS.iter().map(|name| self.m.w.layer(il, name)).collect::<anyhow::Result<_>>()?;

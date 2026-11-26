@@ -639,7 +639,11 @@ impl GpuModel<'_> {
                     // resident GEMMs, instead of a PCIe copy of each that costs more than the CPU's pass.
                     // STRATA_CPU_PF_ROWS=R: in a single-request prefill, the CPU also runs each missed expert that has
                     // at most R rows in this chunk; the busier ones still copy over PCIe. 0 (default) keeps the copy.
-                    let cpu_rows = std::env::var("STRATA_CPU_PF_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                    // STRATA_CPU_PF_MAX_TOKENS=T: apply that split only to chunks of at most T tokens (0, the default: all).
+                    let cpu_max_t = std::env::var("STRATA_CPU_PF_MAX_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                    let cpu_rows = if cpu_max_t == 0 || t <= cpu_max_t {
+                        std::env::var("STRATA_CPU_PF_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0)
+                    } else { 0 };
                     let cpu = if c.hadamard.is_none() && !missed.is_empty() && (rows.is_some() || cpu_rows > 0) {
                         let take: Vec<usize> = if rows.is_some() {
                             std::mem::take(&mut missed)

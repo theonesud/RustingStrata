@@ -2,7 +2,7 @@
 
 This is a modified version of RustingStrata. RustingStrata is created by Vasyl Trefilov. The original project is https://github.com/RustingStudio/RustingStrata. This version is distributed under the RustingStrata License 1.0 in `LICENSE.md`.
 
-Base: tag `v1.3.7`.
+Base: upstream `origin/main` at `e145a23` (merged 2026-12-04, after tag `v1.4.6`).
 
 ## Changes
 

@@ -112,6 +112,37 @@ pub const SAME_X: i32 = 4;
 /// do not change.
 pub const BATCHED: i32 = 8;
 
+/// Runs of `pos` (M-RoPE positions, one a token) in which each section stays or moves by one a token: (first token,
+/// tokens, whether section s moves). One row of an image grid is one run.
+pub fn mrope_segments(pos: &[[i32; 4]]) -> Vec<(usize, usize, [bool; 4])> {
+    let (mut segs, mut a, n) = (vec![], 0, pos.len());
+    while a < n {
+        let inc: [bool; 4] = std::array::from_fn(|s| a + 1 < n && pos[a + 1][s] - pos[a][s] == 1);
+        let fits = |r: usize| (0..4).all(|s| pos[a + r][s] == pos[a][s] + if inc[s] { r as i32 } else { 0 });
+        let len = (1..n - a).take_while(|&r| fits(r)).count() + 1;
+        segs.push((a, len, inc));
+        a += len;
+    }
+    segs
+}
+
+/// `rope_mrope` of many tokens (`per` heads each, `stride` floats apart) at `x`, run by `segs` (`mrope_segments`):
+/// `pos` holds each segment's first positions as four [position, 0] pairs. A section that moves turns token by token,
+/// one that stays turns the segment's tokens as one.
+pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, segs: &[(usize, usize, [bool; 4])], pos: u64,
+                           n_rot: usize, base: f32, sections: [usize; 4]) -> anyhow::Result<()> {
+    for (k, &(a, len, inc)) in segs.iter().enumerate() {
+        let (half, mut lo, xa) = (n_rot / 2, 0, x + (4 * a * per * stride) as u64);
+        for (s, n) in sections.into_iter().enumerate() {
+            let hi = if s == 3 { half } else { (lo + n).min(half) };
+            let p = pos + (32 * k + 8 * s) as u64;
+            if hi > lo { g.rope_pairs(xa, stride, len * per, if inc[s] { per } else { len * per }, n_rot, p, base, lo, hi)?; }
+            lo = hi;
+        }
+    }
+    Ok(())
+}
+
 /// The weight type `Backend::upload` stores a tensor of type `ty` as: F16 as F32 (no F16 kernels; F32 holds every F16
 /// value exactly). Expert tensors are copied raw by `GpuModel::load_part`, not through `upload`.
 pub fn upload_type(ty: GgmlType) -> GgmlType { if ty == GgmlType::F16 { GgmlType::F32 } else { ty } }
@@ -127,6 +158,12 @@ pub trait Backend: Send {
     }
     /// Zeroed buffer of `bytes` (at least 1).
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf>;
+    /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
+    /// without it fall back to device memory.
+    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
+    /// Decode attention of `nt` tokens over a host-RAM cache (`alloc_host`) computed on the CPU, written to `out`
+    /// with the output gate `qg` applied. Ok(false): not supported here, use `attn_decode_q`.
+    fn attn_host(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()>;
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()>;
     fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()>;
@@ -136,12 +173,26 @@ pub trait Backend: Send {
     fn mem_info(&self) -> anyhow::Result<(usize, usize)>;
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
+    /// A second queue for host-to-device copies, so they run beside the kernels (a prompt chunk's expert staging).
+    /// `htod_side` queues a copy there; `side_mark`/`main_mark` record the point each queue has reached, and
+    /// `main_waits`/`side_waits` hold the other queue there. A backend with one queue copies in order with its
+    /// kernels, so these defaults are already correct.
+    fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod(src, dst, off) }
+    /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
+    /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
+    fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
+    fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
+    fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
+    fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }
+    fn side_waits(&self, _main_mark: usize) -> anyhow::Result<()> { Ok(()) }
     /// Run the ops `f` queues as the graph recorded under `key`, recording it on first use. `f` runs only when
     /// recording, so its ops must read per-call values from device memory.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()>;
     /// Free the graph recorded under `key`, if there is one. For a caller whose keys change as it runs (a graph holds
     /// device memory, and CUDA stops recording at a fixed number of them).
     fn graph_drop(&self, _key: u64) -> anyhow::Result<()> { Ok(()) }
+    /// Free every recorded graph, after buffers they use were replaced (a slot's KV cache grew).
+    fn graph_clear(&self) -> anyhow::Result<()> { Ok(()) }
     /// Queue the ops of `f`, none of which reads what another writes, with no ordering among them (Vulkan: no
     /// barriers between them); ops after the batch see all their results.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
@@ -205,8 +256,11 @@ pub trait Backend: Send {
         Ok(GpuTensor::new(t.ty, t.rows, t.cols, b).with_scale(t.scale))
     }
 
-    /// u16 words of a KV cache for `n` values: f16, or q8 with one f16 scale per 32 values.
+    /// u16 words of a KV cache row for `n` values in the K format (and, separately, the V format).
+    /// `kv_row_words` is the size of one K row plus one V row.
     fn kv_words(&self, n: usize) -> usize;
+    fn kv_words_v(&self, n: usize) -> usize { self.kv_words(n) }
+    fn kv_row_words(&self, n: usize) -> usize { self.kv_words(n) + self.kv_words_v(n) }
     /// GEMM over a tile list: for each tile, positions m0 .. m0 + cnt get y[m, 0..rows] = W_tile x[xrow[m]] (x row m
     /// when `xrow` is 0). `tiles` is a device array of [w, m0 | cnt << 32]. `act`: 0 stores, 1 computes
     /// y = silu(y) * result (SwiGLU with the gate already in y), 2 adds to y; `| SAME_X` as below. `n_x`: rows of x
@@ -303,6 +357,12 @@ pub trait Backend: Send {
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()>;
     /// g = silu(g) * u.
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()>;
+    /// g = silu(min(g, lim)) * clamp(u, -lim, lim).
+    fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
+    /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
+    /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
+    /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).
+    fn ds_rope(&self, _x: u64, _xs: usize, _y: u64, _ys: usize, _rows: usize, _nh: usize, _hd: usize, _ow: usize, _n_rot: usize, _cs: u64, _inverse: bool, _scale: f32, _sink: usize) -> anyhow::Result<()> { anyhow::bail!("{}: ds_rope not implemented", self.name()) }
     /// Beta*tanh(gate/beta) * sigmoid(gate) * lb*tanh(up/lb) as in `situ`, directly quantized as `quant_xq` into `xq`.
     fn situ_q(&self, _y: u64, _n: usize, _rows: usize, _scale: u64, _beta: f32, _lb: f32, _xq: u64) -> anyhow::Result<()> { anyhow::bail!("{}: situ_q not implemented", self.name()) }
     /// `x[i] = cap * tanh(x[i] / cap)` for `i < n`.
@@ -345,6 +405,10 @@ pub trait Backend: Send {
     fn ink_clip(&self, x: u64, scale: u64, w: usize, rows: usize, thr: f32, eps: f32, mul: f32, dst: u64) -> anyhow::Result<()> {
         self.ink_clip_n(x, scale, w, rows, 1, thr, eps, mul, dst, 0, 1, 0, 0.0, 1.0)
     }
+    /// Like `ink_clip`, for a V cache.
+    fn ink_clip_v(&self, x: u64, scale: u64, w: usize, rows: usize, thr: f32, eps: f32, mul: f32, dst: u64) -> anyhow::Result<()> {
+        self.ink_clip_n_v(x, scale, w, rows, 1, thr, eps, mul, dst, 0, 1, 0, 0.0, 1.0)
+    }
     /// Batched `ink_clip` over `nt` tokens of `rows` rows each (`x`: `[nt][rows][w]`, `scale`: `[rows][w]` or 0).
     /// When `dst != 0`, stores token `tok` at KV row `(dst_at0 + tok) % dst_ring`. When `log_alpha != 0.0`,
     /// scales `mul` by `1 + log_alpha * ln(max((pos0 + tok + 1) / log_floor, 1))`.
@@ -356,6 +420,15 @@ pub trait Backend: Send {
     ) -> anyhow::Result<()> {
         anyhow::bail!("{}: Inkling 2 device decode not implemented", self.name())
     }
+    /// Like `ink_clip_n`, for a V cache. Backends with one format for both halves treat it identically.
+    fn ink_clip_n_v(
+        &self, x: u64, scale: u64, w: usize, rows: usize, nt: usize,
+        thr: f32, eps: f32, mul: f32,
+        dst: u64, dst_at0: usize, dst_ring: usize,
+        pos0: usize, log_alpha: f32, log_floor: f32,
+    ) -> anyhow::Result<()> {
+        self.ink_clip_n(x, scale, w, rows, nt, thr, eps, mul, dst, dst_at0, dst_ring, pos0, log_alpha, log_floor)
+    }
     /// Graph-capturable `ink_clip_n`: reads `pos0` from device `i32` pointer `pos_ptr` (`dst_at0 = pos0 % dst_ring`).
     fn ink_clip_pos(
         &self, _x: u64, _scale: u64, _w: usize, _rows: usize, _nt: usize,
@@ -364,6 +437,15 @@ pub trait Backend: Send {
         _pos_ptr: u64, _log_alpha: f32, _log_floor: f32,
     ) -> anyhow::Result<()> {
         anyhow::bail!("{}: Inkling 2 device decode not implemented", self.name())
+    }
+    /// Like `ink_clip_pos`, for a V cache.
+    fn ink_clip_pos_v(
+        &self, x: u64, scale: u64, w: usize, rows: usize, nt: usize,
+        thr: f32, eps: f32, mul: f32,
+        dst: u64, dst_ring: usize,
+        pos_ptr: u64, log_alpha: f32, log_floor: f32,
+    ) -> anyhow::Result<()> {
+        self.ink_clip_pos(x, scale, w, rows, nt, thr, eps, mul, dst, dst_ring, pos_ptr, log_alpha, log_floor)
     }
     /// Attention of one token over `rows` key and value rows (`nkv * hd` wide in active KV format; the token's own row is `at`, the
     /// row before it `at - 1` modulo `rows`). Logit: q.k / sqrt(hd) + r.bias[distance] (distance < `ext`) - sink, a
@@ -397,11 +479,43 @@ pub trait Backend: Send {
     /// valid) names the rows of the f16 caches `kc`/`vc` (`[(pos * nkv + g) * hd]`) that query t attends. `q` and
     /// `out` are f32 `[t][head][hd]`. Kolibri's sparse layers.
     fn attn_sel(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: attention over key lists not implemented", self.name()) }
+    /// Lightning-indexer scores: out[t][j] = sum over heads h of max(q[t][h] . k[j], 0) * w[t][h]; q f32
+    /// [nt][nh][hd], w f32 [nt][nh], k f32 [nk][hd]. The queries are the last nt of the nk positions; only the scores
+    /// up to each query's own position (j <= nk - nt + t) are defined.
+    fn idx_score(&self, _q: u64, _w: u64, _k: u64, _out: u64, _nt: usize, _nk: usize, _nh: usize, _hd: usize) -> anyhow::Result<()> { anyhow::bail!("{}: indexer scores not implemented", self.name()) }
+    /// Absorbed MLA attention: `nh` heads of pre-scaled f32 queries (hd) over f16 latent rows `kc` (hd, V their first
+    /// vd); query t sees `cnt[t]` keys, positions `idx[t * ns..]` or 0.. when `idx` is 0. `out`: f32 [t][head][vd].
+    /// `qp` (not 0): the query dims from vd on are read there (rows `qps` apart) and `q` holds only the first vd
+    /// (rows vd apart); all dims are scaled by `qsc`.
+    fn mla_attn(&self, _q: u64, _kc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _hd: usize, _vd: usize, _ns: usize, _nmax: usize, _qp: u64, _qps: usize, _qsc: f32) -> anyhow::Result<()> { anyhow::bail!("{}: MLA attention not implemented", self.name()) }
+    /// Attention of a vision encoder: each of the `n` rows of `q` sees all `n` keys (no mask). `q`, `k`, `v` and `out`
+    /// are f32 `[n][nh][hd]`.
+    /// Layer norm with bias of `rows` rows of `n` (vision encoder): out = (x - mean) / sqrt(var + eps) * w + b.
+    fn vit_norm(&self, _x: u64, _out: u64, _w: u64, _b: u64, _rows: usize, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_norm not implemented", self.name()) }
+    /// y[r][c] = act(y[r][c] + bias[c]), rows `stride` floats apart; act 0 none, 1 GELU (tanh), 2 GELU (erf), 3 quick
+    /// GELU, 4 SiLU. rows <= 65535.
+    fn vit_bias(&self, _y: u64, _stride: usize, _bias: u64, _rows: usize, _cols: usize, _act: i32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_bias not implemented", self.name()) }
+    /// `ops::rope_vision` of Qwen3-VL tokens in 2x2 merge order (`m` the merge size, `mx` merged blocks a row), x
+    /// [n][nh][hd]. n <= 65535.
+    fn vit_rope(&self, _x: u64, _n: usize, _nh: usize, _hd: usize, _m: usize, _mx: usize, _base: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_rope not implemented", self.name()) }
+    fn vit_attn(&self, _q: u64, _k: u64, _v: u64, _out: u64, _n: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vision attention not implemented", self.name()) }
+    /// Whether `ink_slots` and `ink_ffn_sum_mb` exist here.
+    fn ink_pool(&self) -> bool { false }
+    /// Inkling 2 decode with an expert pool: the lookup of `ink_route`'s experts in `table` (`slots`, `wh`), the
+    /// routing and on a miss `h` (nh floats, at word `h_off`) written to the CPU worker's mailbox `mb`.
+    fn ink_slots(&self, _ids: u64, _wts: u64, _table: u64, _slots: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _h_off: usize, _step: u64, _k: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: no Inkling 2 expert pool kernels", self.name())
+    }
+    /// `ink_ffn_sum` of the pool's experts, plus the CPU worker's answer at word `y_off` of `mb` when one missed.
+    fn ink_ffn_sum_mb(&self, _acc: u64, _d: u64, _wh: u64, _k: usize, _n: usize, _mb: u64, _y_off: usize, _step: u64, _slots: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: no Inkling 2 expert pool kernels", self.name())
+    }
     fn ink_route(&self, _logits: u64, _bias: u64, _ids: u64, _wts: u64, _gu_sc: u64, _dn_sc: u64, _gsc_out: u64, _n_expert: usize, _k: usize, _exp_scale: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: Inkling 2 router not implemented", self.name()) }
-    /// Gyro files (`config::Hadamard`): each of `rows` rows of n floats at `x` (times silu(x) * u first when `u` is
-    /// not 0) becomes H (s x) per `block` values, written to `out`, which may be `x`. `s`: the row's n signs as floats.
-    fn hadamard(&self, _x: u64, _u: u64, _s: u64, _out: u64, _n: usize, _block: usize, _rows: usize) -> anyhow::Result<()> {
-        anyhow::bail!("this file rotates its expert inputs (prism.hadamard), which the {} backend does not do", self.name())
+    /// Rotated files (`config::Hadamard`): each of `rows` rows of n floats at `x` (times silu(x) * u first when `u` is
+    /// not 0) becomes H (s x) per `block` values, written to `out`. `s`: the row's n signs as floats. With `perm` (n u32
+    /// indices, not 0) value c of a row is x[perm[c]] of that row and `out` must not be `x`; otherwise `out` may be `x`.
+    fn hadamard(&self, _x: u64, _u: u64, _s: u64, _perm: u64, _out: u64, _n: usize, _block: usize, _rows: usize) -> anyhow::Result<()> {
+        anyhow::bail!("this file rotates its matrix inputs (prism.hadamard), which the {} backend does not do", self.name())
     }
     /// The SwiGLU of `rows` rows of n for a GEMV with quantized weights: either g = silu(g) * u (returns 0), or
     /// silu(g) * u quantized into `xq` as `quant_xq` does (returns xq, for the GEMV's xq; g is then left as is).
@@ -417,6 +531,26 @@ pub trait Backend: Send {
     /// `interleave`: value head h reads key head h / (nv / nk), else h % nk.
     /// `dt_bias` not 0: beta and g are raw, and the kernel applies `ssm_gates` (with `dt_bias` and `a`) as it reads them.
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()>;
+    /// `conv_silu` (no norm) of rows r = 0..states.len(), `ch` floats apart in qkv and y, each with its conv state
+    /// states[r]; `tab` is a device table that holds states[r] at tab[2r], for a backend that does all rows in one launch.
+    fn conv_silu_rows(&self, qkv: u64, tab: u64, states: &[u64], w: u64, y: u64, ch: usize, kw: usize, eps: f32) -> anyhow::Result<()> {
+        let _ = tab;
+        for (r, &s) in states.iter().enumerate() {
+            let o = (4 * r * ch) as u64;
+            self.conv_silu(qkv + o, s, w, y + o, ch, kw, 0, eps)?;
+        }
+        Ok(())
+    }
+    /// `deltanet` of one token a row (gates applied), row r at token r's place in y, beta, g and o, with its state
+    /// states[r]; `tab` holds states[r] at tab[2r + 1] (as in `conv_silu_rows`).
+    fn deltanet_rows(&self, y: u64, tab: u64, states: &[u64], beta: u64, g: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, ych: usize) -> anyhow::Result<()> {
+        let _ = tab;
+        for (r, &s) in states.iter().enumerate() {
+            self.deltanet(y + (4 * r * ych) as u64, s, beta + (4 * r * nv) as u64, g + (4 * r * nv) as u64, 0, 0, o + (4 * r * nv * dv) as u64,
+                          nk, nv, interleave, dk, dv, scale, 1, ych, 0, 0)?;
+        }
+        Ok(())
+    }
     /// Stride (in tokens) between saved DeltaNet checkpoints in `snap` (`1` saves every token, `4` saves every 4th token).
     fn delta_snap_stride(&self) -> usize { 1 }
     fn deltanet_strided(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize, _snap_stride: usize) -> anyhow::Result<()> {

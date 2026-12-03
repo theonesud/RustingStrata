@@ -1,4 +1,5 @@
 pub mod memory;
+pub mod host_attn;
 pub mod term;
 pub mod calibrate;
 
@@ -36,6 +37,9 @@ pub mod deepseek;
 pub mod gemma4;
 pub mod glm;
 pub mod hy4;
+pub mod gigachat4;
 pub mod kolibri;
 pub mod inkling2;
 pub mod ngram;
+pub mod raon;
+pub mod kv_turbo;

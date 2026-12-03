@@ -51,8 +51,10 @@ pub struct ExpertCache {
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
 /// `~/.cache`.
 pub fn cache_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME").or_else(|| std::env::var_os("LOCALAPPDATA")).map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
+    // An empty variable is unset, not the working folder.
+    let env = |k| std::env::var_os(k).filter(|v| !v.is_empty());
+    env("XDG_CACHE_HOME").or_else(|| env("LOCALAPPDATA")).map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env("HOME").unwrap_or_default()).join(".cache"))
         .join("rusting_strata")
 }
 
@@ -147,18 +149,23 @@ impl ExpertCache {
             for name in MATS { let t = m.w.layer(i / n, name)?.expert(i % n, n); rs.push((t.data.as_ptr() as usize, t.data.len())); }
         }
         pre.send(rs);
-        for i in order {
+        // The hottest two thirds leave the page cache once on the card (`drop_cached`): loading a model larger than
+        // RAM otherwise pushes out the experts the last prompt read, and the next prompt reads them from disk again.
+        // The coldest third stays cached, since `swap` moves those off the card and decode then misses on them.
+        // Gyro-S 54.5 GB, 30 GB RAM, second process after a cold one: first pp512 5.5 s -> 1.6 s, decode unchanged.
+        let hot = order.len() * 2 / 3;
+        for (k, i) in order.into_iter().enumerate() {
             let p = cache.layers[i / n].as_ref().unwrap().pool;
             let slot = cache.pools[p].owner.len();
             cache.pools[p].owner.push((i / n, i % n));
-            cache.place(m, gpu, i / n, i % n, slot, false)?;
+            cache.place(m, gpu, i / n, i % n, slot, false, k < hot)?;
         }
         for il in 0..cache.layers.len() { cache.sync_table(gpu, il)?; }
         Ok(cache)
     }
 
     /// Copy expert `e` of layer `il` into `slot` of its pool and point the table at it.
-    fn place(&mut self, m: &Model, gpu: &dyn Backend, il: usize, e: usize, slot: usize, sync: bool) -> anyhow::Result<()> {
+    fn place(&mut self, m: &Model, gpu: &dyn Backend, il: usize, e: usize, slot: usize, sync: bool, drop: bool) -> anyhow::Result<()> {
         let lx = self.layers[il].as_mut().unwrap();
         let pool = &mut self.pools[lx.pool];
         for (name, mat) in MATS.iter().zip(&lx.mats) {
@@ -166,7 +173,7 @@ impl ExpertCache {
             let o = slot * pool.slot_bytes + mat.off;
             debug_assert_eq!(t.data.len(), mat.bytes);
             gpu.htod(t.data, &pool.buf, o)?;
-            crate::weights::cold(t.data);
+            if drop { crate::weights::drop_cached(t.data) } else { crate::weights::cold(t.data) }
         }
         lx.table[e] = slot as i32;
         if sync { self.sync_table(gpu, il)?; }
@@ -178,7 +185,8 @@ impl ExpertCache {
         Ok(())
     }
 
-    pub fn layer(&self, il: usize) -> Option<&LayerExperts> { self.layers[il].as_ref() }
+    // A part of a --device split holds layers up to the end of its range only; later layers have no experts here.
+    pub fn layer(&self, il: usize) -> Option<&LayerExperts> { self.layers.get(il)?.as_ref() }
     pub fn base(&self, lx: &LayerExperts) -> (u64, usize) {
         let p = &self.pools[lx.pool];
         (p.buf.addr(), p.slot_bytes)
@@ -227,26 +235,67 @@ impl ExpertCache {
     }
 
     /// After a prefill: the prompt's routing joins `counts`, scaled back to steady-state size, and the placement
-    /// follows. A long prompt still decides the placement the reply starts with, but its thousands of tokens no
-    /// longer outweigh the reply's: the reply's own routing moves the placement as fast as in any other run.
-    pub fn settle(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
-        let n = self.n_expert;
-        if self.profile.is_some() {
-            for il in 0..self.layers.len() {
-                let r = il * n..(il + 1) * n;
-                for i in r.clone() { self.counts[i] += self.prompt[i]; }
-                let sum = self.counts[r.clone()].iter().sum::<f32>();
-                if sum > self.steady { for i in r { self.counts[i] *= self.steady / sum; } }
-            }
-            self.swap(m, gpu, usize::MAX)?;
+    /// follows. A long prompt still decides the placement the reply starts with.
+    ///
+    /// `keep_decode` (serve): the prompt blends in gently (25% of steady state) and swaps at most 10% of each pool's
+    /// slots, then `counts` go back to what decode had learned, so a turn's tool output neither flushes the last
+    /// reply's hot set nor erases its counts (#139). `STRATA_PREFILL_PROTECT=1` turns the gentle blend on elsewhere,
+    /// `=0` off, `strict` swaps nothing. Not the default outside serve: on Qwen3.6-35B-A3B (8k prompt, 128-token
+    /// reply, cold start) it lowered the reply's expert hit rate from 83% to 76%.
+    pub fn settle(&mut self, m: &Model, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<()> {
+        let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
+        if self.profile.is_some() && !mode.eq_ignore_ascii_case("strict") {
+            let protect = if mode.is_empty() { keep_decode } else { mode != "0" };
+            let kept = keep_decode.then(|| self.counts.clone());
+            self.blend_prompt(protect);
+            let max_swaps = if protect {
+                let min_pool = self.pools.iter().map(|p| p.owner.len()).filter(|&l| l > 0).min().unwrap_or(0);
+                (min_pool / 10).max(1)
+            } else {
+                usize::MAX
+            };
+            self.swap(m, gpu, max_swaps)?;
+            if let Some(k) = kept { self.counts = k; }
         }
         self.prompt.fill(0.0);
         Ok(())
     }
 
-    /// Forget the short-term routing counts: the prompt's thousands of tokens no longer outweigh the reply's first
-    /// tokens, so `adapt` follows the text being decoded instead of the prompt that produced it.
-    pub fn reset_counts(&mut self) { self.counts.fill(0.0); }
+    /// `settle`'s blend: per layer, add the prompt's routing (capped at 25% of steady state when `protect`) to
+    /// `counts` and scale the layer back to steady-state size.
+    fn blend_prompt(&mut self, protect: bool) {
+        let n = self.n_expert;
+        let prompt_cap = if protect { 0.25 * self.steady } else { f32::INFINITY };
+        for il in 0..self.layers.len() {
+            let r = il * n..(il + 1) * n;
+            let psum: f32 = self.prompt[r.clone()].iter().sum();
+            let pscale = if psum > prompt_cap { prompt_cap / psum } else { 1.0 };
+            for i in r.clone() { self.counts[i] += self.prompt[i] * pscale; }
+            let sum = self.counts[r.clone()].iter().sum::<f32>();
+            if sum > self.steady { for i in r { self.counts[i] *= self.steady / sum; } }
+        }
+    }
+
+    /// Top `top_k` hottest non-resident experts of `next_il` (by short-term `counts`, falling back to `long`),
+    /// returned as `(ptr, len)` mmap byte ranges for asynchronous NVMe read-ahead (`Prefetch::send`) while layer
+    /// `il` computes on the GPU.
+    pub fn cold_ranges_for_next(&self, m: &Model, next_il: usize, top_k: usize) -> Vec<(usize, usize)> {
+        let Some(lx) = self.layers.get(next_il).and_then(|l| l.as_ref()) else { return Vec::new() };
+        let n = self.n_expert;
+        let base = next_il * n;
+        let mut cands: Vec<usize> = (0..n).filter(|&e| lx.table[e] < 0).collect();
+        if cands.is_empty() { return Vec::new(); }
+        let score = |e: usize| self.counts[base + e] + 0.01 * self.long[base + e];
+        smallest(&mut cands, top_k, |&a, &b| score(b).total_cmp(&score(a)));
+        let mut rs = Vec::with_capacity(cands.len() * 3);
+        for (name, mat) in MATS.iter().zip(&lx.mats) {
+            let Ok(w) = m.w.layer(next_il, name) else { continue };
+            for &e in &cands {
+                rs.push((w.data.as_ptr() as usize + e * mat.bytes, mat.bytes));
+            }
+        }
+        rs
+    }
 
     /// Decay counts, then per pool swap up to `max_swaps` cold residents for clearly hotter missed experts.
     pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
@@ -271,7 +320,7 @@ impl ExpertCache {
                 let (oil, oe) = self.pools[p].owner[slot];
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
                 self.pools[p].owner[slot] = (h / n, h % n);
-                self.place(m, gpu, h / n, h % n, slot, false)?;
+                self.place(m, gpu, h / n, h % n, slot, false, false)?;
                 touched.extend([oil, h / n]);
                 self.swaps += 1;
             }
@@ -399,5 +448,18 @@ mod tests {
         assert_eq!(&all[4..], &[9.0; 4]);
         let longer = profile_update(&existing, 4, &[1.0; 12], &[true, false, true]);
         assert_eq!(longer.len(), 12, "a longer profile grows without losing the file's counts");
+    }
+
+    #[test]
+    fn prefill_protect_blends_gently_and_preserves_hot_decode_counts() {
+        let mut c = fake(1, 4, 2, None);
+        // Hot decode experts 0 and 1, then a huge prompt hitting cold experts 2 and 3.
+        c.counts = vec![40.0, 40.0, 0.0, 0.0];
+        c.steady = 80.0;
+        c.record_prompt(0, &[2, 2, 2, 2, 3, 3, 3, 3]);
+        // Protected, the prompt adds at most 0.25 * steady; the layer is scaled back to steady, the decode set stays hotter.
+        c.blend_prompt(true);
+        let s: f32 = c.counts.iter().sum();
+        assert!((s - 80.0).abs() < 1e-3 && c.counts[0] > 8.0 * c.counts[2] && c.counts[2] > 0.0, "{:?}", c.counts);
     }
 }
